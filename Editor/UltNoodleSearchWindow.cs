@@ -8,6 +8,135 @@ using UnityEditor.Experimental.GraphView;
 using UnityEngine;
 using UnityEngine.UIElements;
 
+public static class NodeSearchIndex
+{
+    public class NodeSearchResult : IComparable<NodeSearchResult>
+    {
+        public CookBook.NodeDef nodeDef;
+        public int keywordsMatched;
+
+        public NodeSearchResult(CookBook.NodeDef node)
+        {
+            nodeDef = node;
+            keywordsMatched = 0;
+        }
+
+        public int CompareTo(NodeSearchResult other)
+        {
+            return keywordsMatched - other.keywordsMatched;
+        }
+    }
+
+    private static Dictionary<string, HashSet<CookBook.NodeDef>> _index = new();
+
+    public static void IndexNode(CookBook.NodeDef nodeDef)
+    {
+        //TEMPORARY KEYWORD STUFF PLEASE REWORK LATER
+        List<string> nodeKeywords = SplitSeachToIndex(nodeDef.Name).ToList();
+
+        foreach(string keyword in nodeKeywords)
+        {
+            for(int i = 1; i <= keyword.Length; i++)
+            {
+                string subKeyword = keyword.Substring(0, i);
+                if(!_index.ContainsKey(subKeyword)) _index.Add(subKeyword, new HashSet<CookBook.NodeDef>());
+                _index[subKeyword].Add(nodeDef);
+            }
+        }
+    }
+
+    public static void IndexNodes(IEnumerable<CookBook.NodeDef> nodes)
+    {
+        foreach(CookBook.NodeDef node in nodes)
+        {
+            IndexNode(node);
+        }
+    }
+
+    private static string[] SplitSeachToIndex(string search)
+    {
+        char[] separators = new char[] {' ', '.', ',', '_'};
+        string[] splits = search.ToLower().Split(separators, StringSplitOptions.RemoveEmptyEntries);
+        return splits.Append(search).ToArray();
+    }
+
+    public static CookBook.NodeDef[] SearchNodes(string search)
+    {
+        Dictionary<CookBook.NodeDef, int> nodeSearch = GetNodes(search);
+        return Sort(nodeSearch);
+    }
+
+    private static CookBook.NodeDef[] Sort(Dictionary<CookBook.NodeDef, int> nodeSearch)
+    {
+        return nodeSearch.OrderByDescending(kvp => kvp.Value).Select(kvp => kvp.Key).ToArray();
+    }
+
+    public static Dictionary<CookBook.NodeDef, int> GetNodes(string search)
+    {
+        string[] splitIndex = SplitSeachToIndex(search);
+        Dictionary<CookBook.NodeDef, int> attempts = new();
+        List<string> intersectIndexes = new();
+        foreach(string index in splitIndex)
+        {
+            if(_index.ContainsKey(index))
+            {
+                HashSet<CookBook.NodeDef> indexedNodes = _index[index];
+
+                bool onlyPrioritize = false;
+                if(indexedNodes.Count >= 1000)
+                {
+                    onlyPrioritize = true;
+                }
+
+                foreach(CookBook.NodeDef node in indexedNodes)
+                {
+                    if(onlyPrioritize)
+                    {
+                        if(attempts.ContainsKey(node)) attempts[node] = attempts[node] + 1;
+                    }
+                    else
+                    {
+                        if(!attempts.ContainsKey(node)) attempts.Add(node, 0);
+                        attempts[node] = attempts[node] + 1;
+                    }
+                }
+            }
+        }
+        List<CookBook.NodeDef> onesToRemove = new();
+        foreach(string keyword in intersectIndexes)
+        {
+            if(_index.ContainsKey(keyword))
+            {
+                foreach(CookBook.NodeDef nodeDef in attempts.Keys)
+                {
+                    if(!_index[keyword].Contains(nodeDef)) onesToRemove.Add(nodeDef);
+                }
+            }
+        }
+        foreach(var one in onesToRemove)
+        {
+            attempts.Remove(one);
+        }
+        return attempts;
+    }
+
+    public static Dictionary<CookBook.NodeDef, int> GetNodes(string search, string[] requiredKeywords)
+    {
+        Dictionary<CookBook.NodeDef, int> allMatchingSearch = GetNodes(search);
+        foreach(string keyword in requiredKeywords)
+        {
+            if(_index.ContainsKey(keyword))
+            {
+                foreach(CookBook.NodeDef nodeDef in allMatchingSearch.Keys)
+                {
+                    if(!_index[keyword].Contains(nodeDef)) allMatchingSearch.Remove(nodeDef);
+                }
+            }
+        }
+        return allMatchingSearch;
+    }
+}
+
 public class UltNoodleSearchWindow : EditorWindow
 {
     public static bool IsSearchOpen => _activeWindow != null;
@@ -23,7 +152,6 @@ public class UltNoodleSearchWindow : EditorWindow
     private Button _settingsButton;
     private VisualElement _settingsMenu;
 
-    private int _curSearchProcess = 0;
     private Vector2 _pendingScreenPos;
 
     private List<CookBook.NodeDef> FilteredNodeDefs = new();
@@ -211,11 +339,6 @@ public class UltNoodleSearchWindow : EditorWindow
 
     private void SetSearchFilter(bool pinIn, Type t)
     {
-
-
-        
-
-
         // lets cache the searchables
 
         // reset FilteredNodeDefs
@@ -228,145 +351,56 @@ public class UltNoodleSearchWindow : EditorWindow
         {
             try
             {
-                var pinz = pinIn ? node.Inputs : node.Outputs;
-                foreach (var pin in pinz)
-                    if (pin.Type == t)
+                foreach (var pin in pinIn ? node.Inputs : node.Outputs)
+                {
+                    if (pin.Flow) continue;
+
+                    if ((pinIn ? pin.Type : t).IsAssignableFrom(pinIn ? t : pin.Type))
                     {
                         FilteredNodeDefs.Add(node);
                         break;
                     }
+                }
             }
             catch (TypeLoadException) { /* ignore evil types */ }
         }
 
-        
-        if (pinIn)
-            FilteredNodeDefs.Sort((a, b) =>
-            {
-                bool aIsInstance = a.CookBook == ObjectMethodCookBook.Instance && a.Inputs[1].Type == t;
-                bool bIsInstance = b.CookBook == ObjectMethodCookBook.Instance && b.Inputs[1].Type == t;
-                if (aIsInstance && bIsInstance) return 0;
-                if (aIsInstance) return -1;
-                if (bIsInstance) return 1;
-
-                // non-instance, sort least Transform usage to most (the far end of most is stupid)
-                var aTs = a.Inputs;
-                var bTs = b.Inputs;
-                int aPinC = 0;
-                foreach (var aPin in aTs)
-                    if (aPin.Type == t) aPinC++;
-                int bPinC = 0;
-                foreach (var bPin in bTs)
-                    if (bPin.Type == t) bPinC++;
-
-                if (aPinC < bPinC) return -1;
-                if (aPinC == bPinC) return 0;
-                return 1;
-            });
+        FilteredNodeDefs.Sort((a, b) =>
+        {
+            var aTs = pinIn ? a.Inputs : a.Outputs;
+            var bTs = pinIn ? b.Inputs : b.Outputs;
+            bool aHasT = aTs.Any(p => p.Type == t);
+            bool bHasT = bTs.Any(p => p.Type == t);
+            if (aHasT && !bHasT) return -1;
+            if (aHasT == bHasT) return 0;
+            if (bHasT && !aHasT) return 1;
+            throw new NotImplementedException();
+        });
     }
 
     private void SearchTypes(int findNum)
     {
-        EditorApplication.CallbackFunction newSearch = null;
-        _curSearchProcess++;
-        int thisSearchNum = _curSearchProcess;
-        int dispNum = findNum;
         _searchedTypes.Clear();
         string targetSearch = _searchBar.value;
-        string[] splitResults = null;
-        int j = 0;
-        bool firstRun = true;
-        if (!targetSearch.StartsWith(".") && targetSearch.Contains("."))
+
+        if(string.IsNullOrEmpty(targetSearch))
         {
-            splitResults = targetSearch.Split('.');
-            targetSearch = splitResults[0] + ".";
+            for(int i = 0; i < findNum; i++)
+            {
+                _searchedTypes.Add(FilteredNodeDefs[i].SearchItem);
+            }
         }
-
-        // To be replaced with some better comparison algorithm.
-        bool CompareString(string stringOne, string stringTwo)
+        else
         {
-            return stringOne.Contains(stringTwo, StringComparison.CurrentCultureIgnoreCase);
+            var nodes = NodeSearchIndex.SearchNodes(targetSearch);
+            int found = 0;
+            foreach (CookBook.NodeDef node in nodes)
+            {
+                if(found > findNum) break;
+                _searchedTypes.Add(node.SearchItem);
+                found++;
+            }
         }
-
-        void EndSearch()
-        {
-            _searchText.style.display = DisplayStyle.None;
-            EditorApplication.update -= newSearch;
-        }
-
-        newSearch = () =>
-        {
-            if (_curSearchProcess != thisSearchNum)
-            {
-                EndSearch();
-                return;
-            }
-            if (firstRun)
-            {
-                firstRun = false;
-                _searchText.style.display = DisplayStyle.Flex;
-            }
-
-            bool skipType = FilteredNodeDefs != UltNoodleEditor.AllNodeDefs;
-
-            // Collect first x that match
-            int i = 0;
-            int n = 0;
-            for (; j < FilteredNodeDefs.Count; j++)
-            {
-                CookBook.NodeDef nd = FilteredNodeDefs[j];
-                if (nd == null) { n++; continue; }
-
-                i++;
-                _searchText.text = "(" + Mathf.RoundToInt(Mathf.Clamp(j * 100 / (float)FilteredNodeDefs.Count, 0, 100)) + "%)";
-
-                if (i > 1000)
-                    break; // next loop pls
-
-                if (dispNum <= 0)
-                { 
-                    //_searchedTypes.Add(GetIncompleteListDisplay());
-                    EndSearch();
-                    return;
-                }
-
-                bool a = BookFilters.ContainsKey(nd.CookBook.GetType());
-                bool b = !BookFilters[nd.CookBook.GetType()];
-                if (a && b) continue; 
-
-                if (!skipType)
-                {
-                    // Primary filter, either strict startswith or loose compare
-                    if (nd.Name.StartsWith(targetSearch, StringComparison.CurrentCultureIgnoreCase))
-                    {
-                        // Secondary filter, second part compare check
-                        if ((splitResults != null) && !CompareString(nd.Name, splitResults[1]))
-                            continue;
-
-                        dispNum--;
-                        if (nd.SearchItem != null) // Why did this start occuring?
-                            _searchedTypes.Add(nd.SearchItem);
-                    }
-                }
-                else
-                {
-                    // Secondary filter, second part compare check
-                    if (!CompareString(nd.Name, targetSearch))
-                        continue;
-                     
-                    dispNum--;
-                    _searchedTypes.Add(nd.SearchItem);
-                }
-            }
-            if (n != 0) Debug.Log("hit " + n + " null nodedefs");
-
-            if (j >= FilteredNodeDefs.Count - 1)
-            {
-                EndSearch();
-            }
-        };
-        EditorApplication.update += newSearch;
-        newSearch.Invoke();
     }
     
     private VisualElement GetIncompleteListDisplay()
